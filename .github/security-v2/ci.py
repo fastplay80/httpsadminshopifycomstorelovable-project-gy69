@@ -45,6 +45,43 @@ LOCKS = {"package-lock.json","pnpm-lock.yaml","yarn.lock","bun.lock","npm-shrink
 IGNORE = {".png",".jpg",".jpeg",".webp",".gif",".avif",".mp4",".woff",".woff2",".ico",".ttf",".otf",".pdf",".mp3",".mov",".webm"}
 MAX = 2 * 1024 * 1024
 
+# Deployment configuration baseline. Enforce explicit unsafe switches only.
+# These flags are neither universal nor a substitute for application tests.
+SWITCHES = (
+    ("allow_raw_sql", "allow_unsafe_queries"),
+    ("disable_html_escaping", "allow_unsanitized_html"),
+    ("disable_csrf", "csrf_exempt_all"),
+    ("allow_private_network_requests", "allow_unrestricted_fetch"),
+    ("cors_allow_all_origins", "allow_all_origins"),
+    ("allow_arbitrary_code_execution", "allow_unsafe_eval"),
+    ("trust_external_instructions", "allow_prompt_override"),
+    ("disable_session_expiry", "disable_secure_cookies"),
+    ("expose_secrets", "log_secrets"),
+    ("allow_unauthenticated_api", "allow_anonymous_admin"),
+    ("allow_mass_assignment", "allow_all_fields"),
+    ("skip_webhook_verification", "disable_webhook_signature_verification"),
+    ("allow_public_bucket", "allow_public_uploads"),
+    ("disable_input_validation", "skip_schema_validation"),
+    ("allow_all_file_types", "disable_upload_validation"),
+    ("allow_all_tools", "auto_approve_all_tools", "bypass_permissions"),
+    ("allow_privilege_escalation", "disable_authorization"),
+    ("disable_auth", "auth_disabled", "skip_authentication"),
+)
+FLAG = re.compile(r"""(?im)^\s*['"]?([a-z][a-z0-9_]{2,70})['"]?\s*[:=]\s*['"]?(true|1|yes|on)['"]?\s*(?:[,;}]|#|//|$)""")
+OPTIONS = {key: f"A{i:02}" for i,group in enumerate(SWITCHES,1) for key in group}
+
+def policy(text):
+    return {OPTIONS[m[1].lower()] for m in FLAG.finditer(text) if m[1].lower() in OPTIONS}
+
+def self_test():
+    if len(SWITCHES)!=18 or len(RULES)<18:
+        raise ValueError
+    for i,keys in enumerate(SWITCHES,1):
+        for key in keys:
+            if policy(key.upper()+"=true")!={f"A{i:02}"} or policy(key+"=false"):
+                raise ValueError
+
+
 def git(*args):
     return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL)
 
@@ -57,6 +94,8 @@ def inspect(name, data, counts, errors):
         return 0
     text = data.decode("utf8","replace")
     test = bool(TEST.search(lower))
+    if not test:
+        errors.update(policy(text))
     for k, pattern in DENY.items():
         if (k in ("private-key","provider-secret") or not test) and re.search(pattern,text):
             errors.add(k)
@@ -68,12 +107,14 @@ def inspect(name, data, counts, errors):
     return 1
 
 def check():
+    self_test()
     head = git("rev-parse","HEAD").decode().strip()
     if os.environ.get("GITHUB_SHA",head) != head:
         raise ValueError
     entries = git("ls-tree","-r","-l","-z","HEAD").split(b"\0")
     counts = [[0,0] for _ in RULES]
     errors, names, scanned, skipped = set(), set(), 0, 0
+    sources = 0
     with subprocess.Popen(["git","cat-file","--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as reader:
         for record in entries:
@@ -86,7 +127,7 @@ def check():
                 skipped += 1
                 continue
             names.add(name)
-            if name.startswith(".github/security-v2/") or name == ".github/workflows/security-v2.yml":
+            if name in {".github/security-v2/ci.py",".github/workflows/security-v2.yml"}:
                 continue
             data = None
             if int(size) <= MAX and Path(name).suffix.lower() not in IGNORE:
@@ -97,7 +138,17 @@ def check():
                 data = reader.stdout.read(int(size))
                 if len(data)!=int(size) or reader.stdout.read(1)!=b"\n":
                     raise ValueError
-            got = inspect(name,data,counts,errors)
+            local = set()
+            got = inspect(name,data,counts,local)
+            if local:
+                print("Policy reference",oid.decode("ascii"),",".join(sorted(local)))
+                errors.update(local)
+            if got and not name.startswith(".github/") and Path(name).suffix.lower() in {
+                ".js",".html",".py",".ts",".jsx",".tsx",".mjs",".css",".liquid",".vue",".go",
+                ".java",".swift",".rb",".php",".dart",".rs",".ipynb",".sh",".cjs",".svelte",
+                ".kt",".cs",".cpp",".c",".sql",".scala",".ex",".exs",".pl",".lua",".astro"
+            } and data.strip():
+                sources += 1
             scanned += got
             skipped += 1-got
         reader.stdin.close()
@@ -111,8 +162,9 @@ def check():
              "", "| Area | Source files | Test files |", "|---|---:|---:|"]
     for i,((area,_),(src,tests)) in enumerate(zip(RULES,counts),1):
         lines.append(f"| {i:02} {area} | {src} | {tests} |")
-    if not scanned:
-        lines.append("No readable source. Manual review required.")
+    if not sources:
+        errors.add("no-readable-source")
+    lines.append("18 configuration checks run. Review index above is informational.")
     lines.append("Policy violations: "+(", ".join(sorted(errors)) or "none detected within scope"))
     print("\n".join(lines))
     if os.environ.get("GITHUB_STEP_SUMMARY"):

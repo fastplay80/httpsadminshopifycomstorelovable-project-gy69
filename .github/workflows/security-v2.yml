@@ -21,5 +21,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test ! -L .github && test ! -L .github/security-v2 && test ! -L .github/security-v2/ci.py
+          test ! -L .github
+          test ! -L .github/security-v2
+          test ! -L .github/security-v2/ci.py
           python3 -I -B .github/security-v2/ci.py .github/workflows/security-v2.yml .github/security-v2/ci.py package-lock.json
